@@ -1,0 +1,391 @@
+import cv2
+import os           
+import traceback    
+import numpy as np
+from cvzone.HandTrackingModule import HandDetector
+
+BASE_PATH = r"D:\Project Dataset"
+STATIC_DIR = os.path.join(BASE_PATH, "Static")
+IMG_SIZE = 300                   
+MAX_HANDS = 1
+DETECTION_CONFIDENCE = 0.5
+TARGET_IMAGES = 50
+
+LABELS = [chr(i) for i in range(ord('A'), ord('Z') + 1)]
+LABELS += [str(i) for i in range(0, 10)]
+
+print("="*70)
+print(" 🤖 ASL DATASET CAPTURE - ENHANCED")
+print("="*70)
+
+def ensure_dirs():
+    """Create nested folder structure: label/left and label/right"""
+    os.makedirs(STATIC_DIR, exist_ok=True)
+    for label in LABELS:
+        label_folder = os.path.join(STATIC_DIR, label)
+        os.makedirs(label_folder, exist_ok=True)
+        os.makedirs(os.path.join(label_folder, 'left'), exist_ok=True)
+        os.makedirs(os.path.join(label_folder, 'right'), exist_ok=True)
+    print(f"✓ Directory structure ready at: {STATIC_DIR}\n")
+
+ensure_dirs()
+
+def get_image_count(label, hand_type):
+    """Get count of images in label/hand_type folder"""
+    try:
+        path = os.path.join(STATIC_DIR, label, hand_type)
+        files = [f for f in os.listdir(path) if f.endswith(('.jpg', '.jpeg', '.png'))]
+        return len(files)
+    except Exception:
+        return 0
+
+def create_hand_mask(frame, hands, margin=80):
+    """
+    OPTION 2: Extract only hand landmarks/keypoints on white background
+    Pure skeleton visualization - perfect for gesture recognition
+    """
+    if not hands:
+        return None
+    
+    hand = hands[0]
+    lmList = hand['lmList']
+    
+    # Get bounding box
+    bbox = hand['bbox']
+    x, y, w_box, h_box = bbox
+    
+    # Add margin
+    x1 = max(0, x - margin)
+    y1 = max(0, y - margin)
+    x2 = min(frame.shape[1], x + w_box + margin)
+    y2 = min(frame.shape[0], y + h_box + margin)
+    
+    # Calculate dimensions
+    crop_w = x2 - x1
+    crop_h = y2 - y1
+    
+    # Create white canvas for the cropped region
+    white_canvas = np.full((crop_h, crop_w, 3), 255, dtype=np.uint8)
+    
+    # Define hand connections (MediaPipe hand landmark connections)
+    connections = [
+        (0, 1), (1, 2), (2, 3), (3, 4),      # Thumb
+        (0, 5), (5, 6), (6, 7), (7, 8),      # Index finger
+        (0, 9), (9, 10), (10, 11), (11, 12), # Middle finger
+        (0, 13), (13, 14), (14, 15), (15, 16), # Ring finger
+        (0, 17), (17, 18), (18, 19), (19, 20), # Pinky
+        (5, 9), (9, 13), (13, 17)            # Palm connections
+    ]
+    
+    # Adjust landmarks to cropped region coordinates
+    adjusted_landmarks = []
+    for lm in lmList:
+        adj_x = lm[0] - x1
+        adj_y = lm[1] - y1
+        adjusted_landmarks.append((adj_x, adj_y))
+    
+    # Draw connections (lines) - GREEN
+    for connection in connections:
+        start_idx, end_idx = connection
+        start_point = adjusted_landmarks[start_idx]
+        end_point = adjusted_landmarks[end_idx]
+        cv2.line(white_canvas, start_point, end_point, (0, 255, 0), 3)
+    
+    # Draw landmarks (points) - GREEN circles
+    for lm in adjusted_landmarks:
+        cv2.circle(white_canvas, lm, 6, (0, 255, 0), -1)
+        cv2.circle(white_canvas, lm, 6, (0, 200, 0), 2)  # Darker outline
+    
+    # Make square with white padding
+    return make_square_white_bg(white_canvas), (x1, y1, x2, y2)
+
+def make_square_white_bg(img):
+    """Helper: Make image square with white background"""
+    h, w = img.shape[:2]
+    max_dim = max(h, w)
+    
+    # Add 20% padding
+    max_dim = int(max_dim * 1.2)
+    
+    # Create white square
+    square = np.full((max_dim, max_dim, 3), 255, dtype=np.uint8)
+    
+    # Center the image
+    y_offset = (max_dim - h) // 2
+    x_offset = (max_dim - w) // 2
+    square[y_offset:y_offset+h, x_offset:x_offset+w] = img
+    
+    return square
+
+def detect_hand_type(hand):
+    """
+    Detect if hand is left or right.
+    In mirrored camera view:
+    - Thumb on RIGHT side of screen = LEFT hand
+    - Thumb on LEFT side of screen = RIGHT hand
+    """
+    lmList = hand['lmList']
+    
+    # Get key landmarks
+    thumb_tip_x = lmList[4][0]
+    thumb_base_x = lmList[2][0]
+    pinky_tip_x = lmList[20][0]
+    pinky_base_x = lmList[17][0]
+    
+    # Calculate average positions
+    thumb_avg = (thumb_tip_x + thumb_base_x) / 2
+    pinky_avg = (pinky_tip_x + pinky_base_x) / 2
+    
+    if thumb_avg < pinky_avg:
+        return 'right'
+    else:
+        return 'left'
+
+def save_image(hand_roi, label, hand_type, count):
+    """Save image in nested structure with high quality"""
+    filename = f"{count}.jpg"
+    filepath = os.path.join(STATIC_DIR, label, hand_type, filename)
+    
+    try:
+        # Resize to target size with high-quality interpolation
+        roi_resized = cv2.resize(hand_roi, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_LANCZOS4)
+        
+        # Save with high quality
+        cv2.imwrite(filepath, roi_resized, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return True
+    except Exception as e:
+        print(f"Error saving image: {e}")
+        return False
+
+def draw_simple_ui(frame, label, left_count, right_count, hand_detected, detected_hand_type):
+    """Draw green-themed UI"""
+    h, w = frame.shape[:2]
+    
+    # Top bar - dark background
+    cv2.rectangle(frame, (0, 0), (w, 100), (30, 30, 30), -1)
+    
+    # Left hand count (green accent)
+    cv2.putText(frame, f"LEFT: {left_count}/{TARGET_IMAGES}", (20, 45), 
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (100, 255, 100), 3)
+    
+    # Current label (bright green)
+    cv2.putText(frame, f"Label: {label}", (w//2 - 100, 45), 
+                cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 255, 0), 3)
+    
+    # Right hand count (green accent)
+    cv2.putText(frame, f"RIGHT: {right_count}/{TARGET_IMAGES}", (w - 280, 45), 
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (100, 255, 100), 3)
+    
+    # Hand detection status
+    if hand_detected:
+        color = (0, 255, 0)  # Bright green when detected
+        cv2.putText(frame, f"Detected: {detected_hand_type.upper()}", (w//2 - 120, 85), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+    else:
+        cv2.putText(frame, "No Hand Detected", (w//2 - 120, 85), 
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (150, 150, 150), 2)
+    
+    # Bottom controls
+    cv2.rectangle(frame, (0, h - 80), (w, h), (30, 30, 30), -1)
+    cv2.putText(frame, "C: Capture | N: Next | P: Previous | ESC: Exit", 
+                (w//2 - 340, h - 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+
+def draw_hand_box(frame, bbox, hand_type, margin=80):
+    """Draw larger green bounding box around hand"""
+    x, y, w_box, h_box = bbox
+    h, w = frame.shape[:2]
+    
+    # Add margin
+    x1 = max(0, x - margin)
+    y1 = max(0, y - margin)
+    x2 = min(w, x + w_box + margin)
+    y2 = min(h, y + h_box + margin)
+    
+    # Draw thick green box
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
+    
+    # Add label
+    label_text = hand_type.upper()
+    cv2.putText(frame, label_text, (x1, y1 - 10), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+
+def show_notification(frame, message, success=True):
+    """Show green notification"""
+    h, w = frame.shape[:2]
+    
+    color = (0, 255, 0) if success else (0, 100, 255)
+    
+    cv2.rectangle(frame, (w//2 - 250, 120), (w//2 + 250, 180), (30, 30, 30), -1)
+    cv2.rectangle(frame, (w//2 - 250, 120), (w//2 + 250, 180), color, 3)
+    cv2.putText(frame, message, (w//2 - 230, 155), 
+                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+print("🎥 Initializing camera...")
+cap = cv2.VideoCapture(0)
+
+if not cap.isOpened():
+    print("❌ Error: Could not open camera")
+    exit(1)
+
+# Set higher resolution for better capture
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+cap.set(cv2.CAP_PROP_FPS, 30)
+
+detector = HandDetector(maxHands=MAX_HANDS, detectionCon=DETECTION_CONFIDENCE)
+print("✓ Camera and detector initialized!\n")
+
+label_index = 0
+current_label = LABELS[label_index]
+notification_counter = 0
+notification_msg = ""
+notification_success = True
+
+print("="*70)
+print("         🚀 ENHANCED ASL DATASET CAPTURE")
+print("="*70)
+print("\n 🎮 CONTROLS:")
+print("  C   - Capture image")
+print("  N   - Next label")
+print("  P   - Previous label")
+print("  ESC - Quit program")
+print(f"\n📝 Starting with: {current_label}")
+print(f"🎯 Target: {TARGET_IMAGES} images per hand")
+print(f"📁 Structure: {current_label}/left/ and {current_label}/right/")
+print("\n✨ IMPROVEMENTS:")
+print("  • Larger capture margin (80px)")
+print("  • Clean white background")
+print("  • Square aspect ratio padding")
+print("  • High-quality JPEG (95% quality)")
+print("  • Green UI theme")
+print("="*70 + "\n")
+
+try:
+    while True:
+        success, frame = cap.read()
+        if not success:
+            print("Error: Could not read frame")
+            break
+        
+        # Flip frame for mirror view
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+        
+        # Detect hands (draw=False for custom drawing)
+        hands, _ = detector.findHands(frame, flipType=False, draw=False)
+        hand_detected = len(hands) > 0
+        detected_hand_type = "none"
+        
+        # Draw hand landmarks manually with green color
+        if hand_detected:
+            hand = hands[0]
+            detected_hand_type = detect_hand_type(hand)
+            
+            # Draw landmarks
+            lmList = hand['lmList']
+            for lm in lmList:
+                cv2.circle(frame, (lm[0], lm[1]), 5, (0, 255, 0), cv2.FILLED)
+            
+            # Draw connections (simplified)
+            connections = [
+                (0, 1), (1, 2), (2, 3), (3, 4),  # Thumb
+                (0, 5), (5, 6), (6, 7), (7, 8),  # Index
+                (0, 9), (9, 10), (10, 11), (11, 12),  # Middle
+                (0, 13), (13, 14), (14, 15), (15, 16),  # Ring
+                (0, 17), (17, 18), (18, 19), (19, 20),  # Pinky
+                (5, 9), (9, 13), (13, 17)  # Palm
+            ]
+            for connection in connections:
+                start = lmList[connection[0]]
+                end = lmList[connection[1]]
+                cv2.line(frame, (start[0], start[1]), (end[0], end[1]), (0, 255, 0), 2)
+            
+            # Draw large capture box
+            draw_hand_box(frame, hand['bbox'], detected_hand_type, margin=80)
+        
+        # Get counts
+        left_count = get_image_count(current_label, 'left')
+        right_count = get_image_count(current_label, 'right')
+        
+        # Draw UI
+        draw_simple_ui(frame, current_label, left_count, right_count, 
+                      hand_detected, detected_hand_type)
+        
+        # Show notification
+        if notification_counter > 0:
+            show_notification(frame, notification_msg, notification_success)
+            notification_counter -= 1
+        
+        # Display with proper window sizing
+        cv2.namedWindow("ASL Dataset Capture", cv2.WINDOW_NORMAL)
+        cv2.imshow("ASL Dataset Capture", frame)
+        
+        key = cv2.waitKey(1) & 0xFF
+        
+        if key == 27:  # ESC
+            print("\n👋 Exiting program...")
+            break
+            
+        elif key == ord('n') or key == ord('N'):
+            label_index = (label_index + 1) % len(LABELS)
+            current_label = LABELS[label_index]
+            left_count = get_image_count(current_label, 'left')
+            right_count = get_image_count(current_label, 'right')
+            notification_msg = f"Switched to: {current_label}"
+            notification_success = True
+            notification_counter = 30
+            print(f"\n➡️  Next: {current_label} (L:{left_count} R:{right_count})")
+
+        elif key == ord('p') or key == ord('P'):
+            label_index = (label_index - 1) % len(LABELS)
+            current_label = LABELS[label_index]
+            left_count = get_image_count(current_label, 'left')
+            right_count = get_image_count(current_label, 'right')
+            notification_msg = f"Switched to: {current_label}"
+            notification_success = True
+            notification_counter = 30
+            print(f"\n⬅️  Previous: {current_label} (L:{left_count} R:{right_count})")
+        
+        elif key == ord('c') or key == ord('C'):
+            if not hand_detected:
+                notification_msg = "No hand detected!"
+                notification_success = False
+                notification_counter = 30
+                print("❌ Cannot capture: No hand detected")
+            else:
+                result = create_hand_mask(frame, hands, margin=80)
+                if result:
+                    hand_isolated, _ = result
+                    hand_type = detect_hand_type(hands[0])
+                    count = get_image_count(current_label, hand_type)
+                    
+                    if save_image(hand_isolated, current_label, hand_type, count):
+                        notification_msg = f"Saved {hand_type.upper()}: {count + 1}/{TARGET_IMAGES}"
+                        notification_success = True
+                        notification_counter = 30
+                        print(f"✓ Saved: {current_label}/{hand_type}/{count}.jpg")
+
+except KeyboardInterrupt:
+    print("\n\n⚠️  Program interrupted by user (Ctrl+C)")
+
+except Exception:
+    print("\n\n❌ An error occurred:")
+    print(traceback.format_exc())
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    
+    print("\n" + "="*70)
+    print(f"💾 Dataset saved at: {STATIC_DIR}")
+    print("="*70)
+    
+    print("\n📊 CAPTURE SUMMARY:")
+    for label in LABELS[:5]:
+        left = get_image_count(label, 'left')
+        right = get_image_count(label, 'right')
+        print(f"  {label}: Left={left}, Right={right}")
+    print("  ...")
+    
+    print("\n✅ Program ended successfully!")
+    print("="*70 + "\n")
